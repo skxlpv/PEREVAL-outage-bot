@@ -1,0 +1,6 @@
+python-telegram-bot>=21.0
+aiohttp>=3.9
+gradio>=4.44
+Pillow>=10.1
+beautifulsoup4>=4.12
+python-dotenv>=1.0
