@@ -983,11 +983,30 @@ def help_text() -> str:
 
 
 CHANNEL_WELCOME_TEXT = (
-    'Бот успішно додано до каналу! 🎉'
+    'Бот успішно додано до каналу! '
+    '<a href="https://emojigraph.org/ru/theme/party/">🎉</a>'
+)
+
+
+CAPTION_FOOTER = (
+    '<a href="https://t.me/pereval_media">PEREVAL</a>'
+    ' | '
+    '<a href="https://t.me/Pereval_connection">написати</a>'
 )
 
 
 def build_caption(
+    sched: ScrapedSchedule,
+    changed: bool = False,
+    tomorrow: bool = False,
+    published: bool = False,
+) -> str:
+    """Caption text for every table the bot sends, followed by a blank line and the footer."""
+    body = _caption_body(sched, changed=changed, tomorrow=tomorrow, published=published)
+    return f"{body}\n\n{CAPTION_FOOTER}"
+
+
+def _caption_body(
     sched: ScrapedSchedule,
     changed: bool = False,
     tomorrow: bool = False,
