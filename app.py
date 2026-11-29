@@ -40,6 +40,7 @@ from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 from telegram import (
     KeyboardButton,
+    LinkPreviewOptions,
     ReplyKeyboardMarkup,
     Update,
 )
@@ -981,6 +982,11 @@ def help_text() -> str:
     )
 
 
+CHANNEL_WELCOME_TEXT = (
+    'Бот успішно додано до каналу! 🎉'
+)
+
+
 def build_caption(
     sched: ScrapedSchedule,
     changed: bool = False,
@@ -1490,9 +1496,25 @@ async def on_my_chat_member(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> N
         if getattr(cm.new_chat_member, "can_post_messages", True) is False and cm.chat.type == "channel":
             log.warning("Bot is admin in %s but cannot post messages", chat_id)
 
+        # Only greet when the bot was just promoted, not when its admin rights are edited later
+        was_admin = cm.old_chat_member.status == "administrator"
+
         await allowed_channels.register_id_async(chat_id)
         await channels.add_async(chat_id)
         log.info("Added to allowed chat %s (%s)", chat_id, cm.chat.title)
+
+        if was_admin:
+            return
+
+        try:
+            await ctx.bot.send_message(
+                chat_id=chat_id,
+                text=CHANNEL_WELCOME_TEXT,
+                parse_mode=ParseMode.HTML,
+                link_preview_options=LinkPreviewOptions(is_disabled=True),
+            )
+        except Exception as e:
+            log.warning("Welcome message to %s failed: %s", chat_id, e)
 
         sched = scraper.last_schedule or await refresh_and_notify(ctx.bot)
         if sched:
