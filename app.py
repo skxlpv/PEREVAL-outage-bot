@@ -1015,12 +1015,12 @@ def _caption_body(
     uk_date = html.escape(format_uk_date(sched.date_str))
     if tomorrow:
         if changed:
-            return f"💡Оновлений графік відключень світла на завтра, {uk_date}"
-        return f"💡Орієнтовний графік відключень світла на завтра, {uk_date}"
+            return f"💡Оновлений графік відключень світла на завтра, {uk_date}."
+        return f"💡Орієнтовний графік відключень світла на завтра, {uk_date}."
 
     if changed:
-        return "💡Оновлений графік на сьогодні"
-    return f"💡Графік відключень світла на сьогодні, {uk_date}"
+        return "💡Оновлений графік на сьогодні."
+    return f"💡Графік відключень світла на сьогодні, {uk_date}."
 
 
 # =========================================================================== #
@@ -1266,7 +1266,7 @@ async def send_schedule_replica(
         err_msg = html.escape(scraper.last_fetch_error or "Сайт тимчасово недоступний")
         await ctx.bot.send_message(
             chat_id,
-            f"🔴 <b>Не вдалося завантажити графік з сайту</b>\n<i>{err_msg}</i>",
+            f"🔴 <b>Не вдалося завантажити графік з сайту</b>\n<i>{err_msg}</i>.",
             parse_mode=ParseMode.HTML,
         )
         return
@@ -1300,11 +1300,11 @@ async def send_tomorrow(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
             err_msg = html.escape(scraper.last_fetch_error)
             await ctx.bot.send_message(
                 chat_id,
-                f"🔴 <b>Не вдалося перевірити графік на завтра</b>\n<i>{err_msg}</i>",
+                f"🔴 <b>Не вдалося перевірити графік на завтра</b>\n<i>{err_msg}</i>.",
                 parse_mode=ParseMode.HTML,
             )
         else:
-            await ctx.bot.send_message(chat_id, "Графік на завтра не знайдено")
+            await ctx.bot.send_message(chat_id, "Графік на завтра не знайдено.")
         return
 
     await ctx.bot.send_photo(
