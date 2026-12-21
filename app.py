@@ -24,10 +24,11 @@ import io
 import json
 import logging
 import os
+import re
 import threading
 import time
 from dataclasses import asdict, dataclass
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Optional
 from urllib.parse import urljoin, urlparse
@@ -139,6 +140,8 @@ UK_MONTHS_GENITIVE = {
     12: "грудня",
 }
 
+DATE_RE = re.compile(r"\b\d{2}\.\d{2}\.\d{4}\b")
+
 logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO)
 # httpx logs full Telegram URLs (which contain the bot token) at INFO level
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -149,15 +152,22 @@ def _s(val: float) -> int:
     return int(round(val * IMG_SCALE))
 
 
-def format_uk_date(date_str: str) -> str:
-    """Convert '27.11.2026' -> '27 листопада'."""
+def parse_schedule_date(date_str: str) -> Optional[date]:
     s = (date_str or "").strip()
     for fmt in ("%d.%m.%Y", "%d.%m.%y", "%Y-%m-%d"):
         try:
-            dt = datetime.strptime(s, fmt)
-            return f"{dt.day} {UK_MONTHS_GENITIVE[dt.month]}"
+            return datetime.strptime(s, fmt).date()
         except ValueError:
             pass
+    return None
+
+
+def format_uk_date(date_str: str) -> str:
+    """Convert '27.11.2026' -> '27 листопада'."""
+    s = (date_str or "").strip()
+    dt = parse_schedule_date(s)
+    if dt is not None:
+        return f"{dt.day} {UK_MONTHS_GENITIVE[dt.month]}"
     parts = s.split(".")
     if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
         day = int(parts[0])
@@ -562,60 +572,120 @@ class OblenergoScraper:
 
     @staticmethod
     def find_tomorrow_link(html_text: str) -> Optional[tuple[str, str]]:
-        """The site shows a link to tomorrow's date next to today's date once it is published."""
+        """The site shows a date link in #gsv_t when a second day is published."""
         soup = BeautifulSoup(html_text, "html.parser")
-        a = soup.select_one("#gsv_t a")
-        if not a:
-            return None
-        date_txt = a.get_text().strip()
-        if not date_txt:
-            return None
-        href = (a.get("href") or "").strip()
-        url = urljoin(OBLENERGO_URL, href) if href else OBLENERGO_URL.rstrip("/") + "/?next"
         base_parsed = urlparse(OBLENERGO_URL)
-        target_parsed = urlparse(url)
-        if target_parsed.scheme not in ("http", "https") or target_parsed.netloc != base_parsed.netloc:
-            log.warning("Blocked external tomorrow link: %s", url)
-            return None
-        return date_txt, url
+        for a in soup.select("#gsv_t a"):
+            m = DATE_RE.search(a.get_text())
+            if not m:
+                continue
+            date_txt = m.group(0)
+            href = (a.get("href") or "").strip()
+            url = urljoin(OBLENERGO_URL, href) if href else OBLENERGO_URL.rstrip("/") + "/?next"
+            target_parsed = urlparse(url)
+            if target_parsed.scheme not in ("http", "https") or target_parsed.netloc != base_parsed.netloc:
+                log.warning("Blocked external tomorrow link: %s", url)
+                continue
+            return date_txt, url
+        return None
+
+    @staticmethod
+    def _extract_page_date(soup: BeautifulSoup) -> Optional[str]:
+        """Extract this page's own date, strictly ignoring any <a> links in #gsv_t."""
+        gsv_t = soup.select_one("#gsv_t")
+        if gsv_t:
+            non_link_text = " ".join(
+                s.strip()
+                for s in gsv_t.find_all(string=True)
+                if s.find_parent("a") is None and s.strip()
+            )
+            m = DATE_RE.search(non_link_text)
+            if m:
+                return m.group(0)
+
+        p_el = soup.select_one("#gsv ul p")
+        if p_el:
+            non_link_text = " ".join(
+                s.strip()
+                for s in p_el.find_all(string=True)
+                if s.find_parent("a") is None and s.strip()
+            )
+            m = DATE_RE.search(non_link_text)
+            if m:
+                return m.group(0)
+
+        return None
 
     async def fetch_all(self) -> FetchResult:
         self.last_fetch_at = datetime.now(TZ)
+        kyiv_today = datetime.now(TZ).date()
+
         html_text = await self._get_html(OBLENERGO_URL)
         if html_text is None:
             self.fetch_err_count += 1
             return FetchResult(None, None, False)
 
-        today = self.parse_html(html_text, prev_schedule=self.last_schedule)
-        if today is None:
+        prevs = (self.last_schedule, self.tomorrow_schedule)
+        main_sched = self.parse_html(html_text, prev_schedules=prevs)
+        if main_sched is None:
             self.fetch_err_count += 1
             return FetchResult(None, None, False)
+
+        main_date = parse_schedule_date(main_sched.date_str)
+
+        # If the main URL already shows tomorrow's date (e.g. late evening / no outages today),
+        # never mislabel it as "today's schedule" — route it to `tomorrow` instead.
+        if main_date is not None and main_date > kyiv_today:
+            main_sched.active_slot = -1
+            today_sched: Optional[ScrapedSchedule] = None
+            link = self.find_tomorrow_link(html_text)
+            if link is not None:
+                date_txt, url = link
+                if parse_schedule_date(date_txt) == kyiv_today:
+                    t_html = await self._get_html(url)
+                    if t_html is not None:
+                        cand = self.parse_html(t_html, prev_schedules=prevs)
+                        if cand is not None and parse_schedule_date(cand.date_str) == kyiv_today:
+                            today_sched = cand
+            self.last_fetch_error = None
+            self.fetch_ok_count += 1
+            return FetchResult(today_sched, main_sched, True)
+
+        today_sched = main_sched
+        if main_date is not None and main_date < kyiv_today:
+            log.info("Main page still shows past date %s (today is %s)", main_sched.date_str, kyiv_today)
 
         link = self.find_tomorrow_link(html_text)
         if link is None:
             self.fetch_ok_count += 1
-            return FetchResult(today, None, True)
+            return FetchResult(today_sched, None, True)
 
         date_txt, url = link
         t_html = await self._get_html(url)
         if t_html is None:
             self.fetch_err_count += 1
-            return FetchResult(today, None, False)
+            return FetchResult(today_sched, None, False)
 
-        tomorrow = self.parse_html(t_html, prev_schedule=self.tomorrow_schedule)
+        tomorrow = self.parse_html(t_html, prev_schedules=prevs)
         self.last_fetch_error = None
         self.fetch_ok_count += 1
-        if tomorrow is None or tomorrow.date_str != date_txt or tomorrow.date_str == today.date_str:
-            log.info("Tomorrow link present (%s) but no valid table behind it", date_txt)
-            return FetchResult(today, None, True)
+        tomorrow_date = parse_schedule_date(tomorrow.date_str) if tomorrow else None
+        if (
+            tomorrow is None
+            or tomorrow.date_str != date_txt
+            or tomorrow.date_str == today_sched.date_str
+            or (tomorrow_date is not None and tomorrow_date <= kyiv_today)
+        ):
+            log.info("Tomorrow link present (%s) but no valid future table behind it", date_txt)
+            return FetchResult(today_sched, None, True)
 
         tomorrow.active_slot = -1
-        return FetchResult(today, tomorrow, True)
+        return FetchResult(today_sched, tomorrow, True)
 
     def parse_html(
         self,
         html_text: str,
-        prev_schedule: Optional[ScrapedSchedule] = None,
+        prev_schedules: tuple[Optional[ScrapedSchedule], ...] = (),
     ) -> Optional[ScrapedSchedule]:
         soup = BeautifulSoup(html_text, "html.parser")
         gsv = soup.select_one("#gsv")
@@ -623,8 +693,15 @@ class OblenergoScraper:
             self.last_fetch_error = "Schedule block #gsv not found on page"
             return None
 
-        date_el = soup.select_one("#gsv_t b") or soup.select_one("#gsv ul p")
-        date_str = date_el.get_text().strip() if date_el else datetime.now(TZ).strftime("%d.%m.%Y")
+        date_str = self._extract_page_date(soup)
+        if not date_str:
+            self.last_fetch_error = "Schedule date not found on page"
+            return None
+
+        prev_match = next(
+            (p for p in prev_schedules if p is not None and p.date_str == date_str),
+            None,
+        )
 
         upd_el = soup.select_one("#gsv_a b")
         upd_time = upd_el.get_text().strip() if upd_el else "--:--"
@@ -657,12 +734,8 @@ class OblenergoScraper:
             if len(q_slots) < 48:
                 start_offset = 48 - len(q_slots)
                 max_start_offset = max(max_start_offset, start_offset)
-                if (
-                    prev_schedule is not None
-                    and prev_schedule.date_str == date_str
-                    and q in prev_schedule.slots
-                ):
-                    prefix = list(prev_schedule.slots[q][:start_offset])
+                if prev_match is not None and q in prev_match.slots:
+                    prefix = list(prev_match.slots[q][:start_offset])
                     if len(prefix) < start_offset:
                         prefix.extend(["з"] * (start_offset - len(prefix)))
                 else:
@@ -1126,35 +1199,39 @@ async def refresh_and_notify(bot) -> Optional[ScrapedSchedule]:
     async with _update_lock:
         res = await scraper.fetch_all()
         today = res.today
-        if not today:
-            return None
-
-        old = scraper.last_schedule
         prev_tomorrow = scraper.tomorrow_schedule
-        scraper.last_schedule = today
+        kyiv_today = datetime.now(TZ).date()
 
-        if old is None:
-            log.info("Initialized scraper: date=%s, upd=%s", today.date_str, today.upd_time)
-            await save_schedule_state(today)
-        elif schedule_changed(old, today):
-            await save_schedule_state(today)
-            rolled_over = old.date_str != today.date_str
-            already_announced = (
-                rolled_over
-                and prev_tomorrow is not None
-                and prev_tomorrow.date_str == today.date_str
-                and not schedule_changed(prev_tomorrow, today)
-            )
-            if already_announced:
-                log.info("New day %s already announced as tomorrow's schedule", today.date_str)
-            else:
-                log.info("🔔 Schedule updated! Date: %s, Upd: %s", today.date_str, today.upd_time)
-                scraper.last_update_at = datetime.now(TZ)
-                await broadcast(bot, today, build_caption(today, changed=True))
+        if today is not None:
+            old = scraper.last_schedule
+            scraper.last_schedule = today
+
+            if old is None:
+                log.info("Initialized scraper: date=%s, upd=%s", today.date_str, today.upd_time)
+                await save_schedule_state(today)
+            elif schedule_changed(old, today):
+                await save_schedule_state(today)
+                rolled_over = old.date_str != today.date_str
+                already_announced = (
+                    rolled_over
+                    and prev_tomorrow is not None
+                    and prev_tomorrow.date_str == today.date_str
+                    and not schedule_changed(prev_tomorrow, today)
+                )
+                if already_announced:
+                    log.info("New day %s already announced as tomorrow's schedule", today.date_str)
+                else:
+                    log.info("🔔 Schedule updated! Date: %s, Upd: %s", today.date_str, today.upd_time)
+                    scraper.last_update_at = datetime.now(TZ)
+                    await broadcast(bot, today, build_caption(today, changed=True))
+        elif scraper.last_schedule is not None:
+            cached_date = parse_schedule_date(scraper.last_schedule.date_str)
+            if cached_date is not None and cached_date != kyiv_today:
+                scraper.last_schedule = None
 
         if res.tomorrow_ok:
             await handle_tomorrow(bot, res.tomorrow)
-        return today
+        return today or scraper.last_schedule
 
 
 async def monitor_loop(bot) -> None:
@@ -1180,17 +1257,6 @@ async def post_init(app: Application) -> None:
     channels.subscribers |= PINNED_CHANNELS
     allowed_channels.ids |= PINNED_CHANNELS
 
-    raw = await remote.get("oblenergo:schedule")
-    if raw:
-        try:
-            scraper.last_schedule = ScrapedSchedule.from_json(raw)
-            log.info(
-                "Restored last schedule: date=%s upd=%s",
-                scraper.last_schedule.date_str, scraper.last_schedule.upd_time,
-            )
-        except Exception as e:
-            log.warning("Could not restore schedule: %s", e)
-
     raw_t = await remote.get("oblenergo:schedule_tomorrow")
     if raw_t is not None:
         scraper.tomorrow_initialized = True
@@ -1200,6 +1266,30 @@ async def post_init(app: Application) -> None:
                 log.info("Restored tomorrow schedule: date=%s", scraper.tomorrow_schedule.date_str)
             except Exception as e:
                 log.warning("Could not restore tomorrow schedule: %s", e)
+
+    raw = await remote.get("oblenergo:schedule")
+    if raw:
+        try:
+            restored = ScrapedSchedule.from_json(raw)
+            kyiv_today = datetime.now(TZ).date()
+            restored_date = parse_schedule_date(restored.date_str)
+            if restored_date is not None and restored_date > kyiv_today:
+                log.warning(
+                    "Restored schedule %s is in the future (today=%s); treating as tomorrow.",
+                    restored.date_str, kyiv_today,
+                )
+                if scraper.tomorrow_schedule is None:
+                    restored.active_slot = -1
+                    scraper.tomorrow_schedule = restored
+                    scraper.tomorrow_initialized = True
+            else:
+                scraper.last_schedule = restored
+                log.info(
+                    "Restored last schedule: date=%s upd=%s",
+                    scraper.last_schedule.date_str, scraper.last_schedule.upd_time,
+                )
+        except Exception as e:
+            log.warning("Could not restore schedule: %s", e)
 
     if not remote.enabled:
         log.warning(
@@ -1258,17 +1348,30 @@ async def send_schedule_replica(
     except Exception:
         pass
 
+    kyiv_today = datetime.now(TZ).date()
     sched = scraper.last_schedule
-    if not sched:
+    sched_date = parse_schedule_date(sched.date_str) if sched else None
+    if sched is None or (sched_date is not None and sched_date != kyiv_today):
         sched = await refresh_and_notify(ctx.bot)
+        sched_date = parse_schedule_date(sched.date_str) if sched else None
+        if sched is not None and sched_date is not None and sched_date > kyiv_today:
+            sched = None
 
     if not sched:
-        err_msg = html.escape(scraper.last_fetch_error or "Сайт тимчасово недоступний")
-        await ctx.bot.send_message(
-            chat_id,
-            f"🔴 <b>Не вдалося завантажити графік з сайту</b>\n<i>{err_msg}</i>.",
-            parse_mode=ParseMode.HTML,
-        )
+        if scraper.last_fetch_error:
+            err_msg = html.escape(scraper.last_fetch_error)
+            await ctx.bot.send_message(
+                chat_id,
+                f"🔴 <b>Не вдалося завантажити графік з сайту</b>\n<i>{err_msg}</i>.",
+                parse_mode=ParseMode.HTML,
+            )
+        elif scraper.tomorrow_schedule is not None:
+            await ctx.bot.send_message(
+                chat_id,
+                "На сайті вже відображається графік на завтра — натисніть «Графік на завтра».",
+            )
+        else:
+            await ctx.bot.send_message(chat_id, "Графік на сьогодні не знайдено.")
         return
 
     png_bytes = render_replica_table(sched)
@@ -1291,10 +1394,13 @@ async def send_tomorrow(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     except Exception:
         pass
 
-    if scraper.tomorrow_schedule is None:
-        await refresh_and_notify(ctx.bot)
-
+    kyiv_today = datetime.now(TZ).date()
     sched = scraper.tomorrow_schedule
+    sched_date = parse_schedule_date(sched.date_str) if sched else None
+    if sched is None or (sched_date is not None and sched_date <= kyiv_today):
+        await refresh_and_notify(ctx.bot)
+        sched = scraper.tomorrow_schedule
+
     if not sched:
         if scraper.last_fetch_error:
             err_msg = html.escape(scraper.last_fetch_error)
@@ -1323,23 +1429,12 @@ async def on_debug_website_status(update: Update, ctx: ContextTypes.DEFAULT_TYPE
         return
 
     sched = scraper.last_schedule
+    t = scraper.tomorrow_schedule
     last_fetch = scraper.last_fetch_at.strftime("%d.%m.%Y %H:%M:%S") if scraper.last_fetch_at else "ще не було"
     last_upd = scraper.last_update_at.strftime("%d.%m.%Y %H:%M:%S") if scraper.last_update_at else "ще не зафіксовано"
     err_str = html.escape(scraper.last_fetch_error or "немає (OK)")
     safe_url = html.escape(OBLENERGO_URL)
 
-    if not sched:
-        text = (
-            f"🌐 <b>Debug: Статус сайту</b>\n\n"
-            f"• URL: <code>{safe_url}</code>\n"
-            f"• Стан: ⏳ дані ще не завантажені\n"
-            f"• Останній запит: <b>{html.escape(last_fetch)}</b>\n"
-            f"• Остання помилка: <b>{err_str}</b>"
-        )
-        await update.effective_message.reply_text(text, parse_mode=ParseMode.HTML)
-        return
-
-    t = scraper.tomorrow_schedule
     if t:
         tomorrow_block = (
             f"опубліковано на <b>{html.escape(t.date_str)}</b> ({html.escape(format_uk_date(t.date_str))})\n"
@@ -1351,6 +1446,17 @@ async def on_debug_website_status(update: Update, ctx: ContextTypes.DEFAULT_TYPE
             f"<b>не опубліковано</b> (initialized={scraper.tomorrow_initialized})"
         )
 
+    if sched:
+        today_block = (
+            f"📅 <b>Сьогодні:</b> <b>{html.escape(sched.date_str)}</b> ({html.escape(format_uk_date(sched.date_str))})\n"
+            f"• Станом на: <b>{html.escape(sched.upd_time)}</b> | місяць: <b>{html.escape(sched.month_name)}</b>\n"
+            f"• Груп зчитано: <b>{len(sched.slots)}</b>\n"
+            f"• active_slot: <code>{sched.active_slot}</code> | start_slot: <code>{sched.start_slot}</code>\n"
+            f"• hash: <code>{html.escape(sched.html_hash[:12])}</code>"
+        )
+    else:
+        today_block = "📅 <b>Сьогодні:</b> <b>немає даних / не опубліковано</b>"
+
     text = (
         f"🌐 <b>Debug: Статус сайту Чернівціобленерго</b>\n\n"
         f"• URL: <code>{safe_url}</code>\n"
@@ -1358,11 +1464,7 @@ async def on_debug_website_status(update: Update, ctx: ContextTypes.DEFAULT_TYPE
         f"• Остання зміна графіка: <b>{html.escape(last_upd)}</b>\n"
         f"• Запитів OK / помилок: <b>{scraper.fetch_ok_count}</b> / <b>{scraper.fetch_err_count}</b>\n"
         f"• Остання помилка: <b>{err_str}</b>\n\n"
-        f"📅 <b>Сьогодні:</b> <b>{html.escape(sched.date_str)}</b> ({html.escape(format_uk_date(sched.date_str))})\n"
-        f"• Станом на: <b>{html.escape(sched.upd_time)}</b> | місяць: <b>{html.escape(sched.month_name)}</b>\n"
-        f"• Груп зчитано: <b>{len(sched.slots)}</b>\n"
-        f"• active_slot: <code>{sched.active_slot}</code> | start_slot: <code>{sched.start_slot}</code>\n"
-        f"• hash: <code>{html.escape(sched.html_hash[:12])}</code>\n\n"
+        f"{today_block}\n\n"
         f"🗓 <b>Завтра:</b> {tomorrow_block}"
     )
     await update.effective_message.reply_text(text, parse_mode=ParseMode.HTML)
