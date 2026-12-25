@@ -1695,7 +1695,6 @@ async def _health(_request):
 
 def run_health_server() -> None:
     app = web.Application()
-    app.router.add_get("/", _health)
     app.router.add_head("/", _health)
     port = int(os.environ.get("PORT", 7860))
     web.run_app(app, host="0.0.0.0", port=port)
