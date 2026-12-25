@@ -35,7 +35,7 @@ from urllib.parse import urljoin, urlparse
 from zoneinfo import ZoneInfo
 
 import aiohttp
-import gradio as gr
+from aiohttp import web
 from PIL import Image, ImageDraw, ImageFont
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
@@ -1537,7 +1537,7 @@ async def on_debug_bot_status(update: Update, ctx: ContextTypes.DEFAULT_TYPE) ->
         f"• Rate-limit користувачів: <b>{USER_RATE_LIMIT_SECONDS} сек.</b>\n"
         f"• BOT_TOKEN: <b>{'✅ задано' if BOT_TOKEN else '❌ не задано'}</b>\n"
         f"• Логотип PEREVAL: <b>{'✅ завантажено' if LOGO_B64 else '⚠️ fallback'}</b>\n"
-        f"• Веб-порт Gradio: <code>{html.escape(str(os.environ.get('PORT', '7860')))}</code>\n\n"
+        f"• Веб-порт: <code>{html.escape(str(os.environ.get('PORT', '7860')))}</code>\n\n"
         f"<b>Моніторинг і мережа:</b>\n"
         f"• Фоновий цикл: <b>{html.escape(monitor_status)}</b>\n"
         f"• Конфлікти polling (Conflict): <b>{html.escape(conflict_info)}</b>\n"
@@ -1660,7 +1660,7 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 # =========================================================================== #
-# Bot Thread & Gradio App (Render / HF Entrypoint)
+# Bot Thread & Minimal Health Server (Render Entrypoint)
 # =========================================================================== #
 def run_bot() -> None:
     if not BOT_TOKEN:
@@ -1689,50 +1689,19 @@ def run_bot() -> None:
     )
 
 
-def get_dashboard_data():
-    sched = scraper.last_schedule
-    date_val = sched.date_str if sched else "Немає даних"
-    upd_val = sched.upd_time if sched else "Немає даних"
-    sub_count = len(subscribers.subscribers)
-    ch_count = len(channels.subscribers)
-    status_str = (
-        f"Активний | Підписників: {sub_count} | Каналів: {ch_count} | "
-        f"Перевірка: кожні {CHECK_INTERVAL_SECONDS}с | "
-        f"Збереження стану: {'Redis' if remote.enabled else 'вимкнено'}"
-    )
-
-    img_preview = None
-    if sched:
-        try:
-            raw_png = render_replica_table(sched)
-            img_preview = Image.open(io.BytesIO(raw_png))
-        except Exception:
-            log.exception("Dashboard render failed")
-
-    return status_str, date_val, upd_val, img_preview
+async def _health(_request):
+    return web.Response(text="OK", status=200)
 
 
-with gr.Blocks(title="PEREVAL Outage Bot Dashboard") as demo:
-    gr.Markdown("# 💡 PEREVAL — бот графіків відключень світла")
-    gr.Markdown(
-        "Моніторить сайт `oblenergo.cv.ua/shutdowns/` та надсилає візуальну репліку таблиці в Telegram при кожній зміні."
-    )
+def run_health_server() -> None:
+    app = web.Application()
+    app.router.add_get("/", _health)
+    app.router.add_head("/", _health)
+    port = int(os.environ.get("PORT", 7860))
+    web.run_app(app, host="0.0.0.0", port=port)
 
-    with gr.Row():
-        box_status = gr.Textbox(label="Стан сервісу", interactive=False)
-        box_date = gr.Textbox(label="Дата на сайті", interactive=False)
-        box_upd = gr.Textbox(label="Станом на", interactive=False)
-
-    image_output = gr.Image(label="Попередній перегляд згенерованої таблиці-репліки", type="pil")
-    btn_refresh = gr.Button("🔄 Оновити дані з сайту")
-    btn_refresh.click(fn=get_dashboard_data, outputs=[box_status, box_date, box_upd, image_output])
-
-    demo.load(fn=get_dashboard_data, outputs=[box_status, box_date, box_upd, image_output])
 
 if __name__ == "__main__":
     t = threading.Thread(target=run_bot, daemon=True)
     t.start()
-    port = int(os.environ.get("PORT", 7860))
-    dash_pass = os.environ.get("DASHBOARD_PASS")
-    auth = ("admin", dash_pass) if dash_pass else None
-    demo.launch(server_name="0.0.0.0", server_port=port, auth=auth)
+    run_health_server()
