@@ -492,12 +492,12 @@ class ScrapedSchedule:
 
 
 def schedule_changed(old: ScrapedSchedule, new: ScrapedSchedule) -> bool:
-    """True only if the schedule date or any upcoming/future slot changed.
+    """True only if the schedule date or any current/upcoming slot changed.
 
     - Ignores 'Станом на' (upd_time), because the site updates it every 30 min
       even when the schedule itself has not changed.
-    - Ignores elapsed/past half-hour slots and any leading cells stripped by
-      the site as time passes, comparing only upcoming slots actually present.
+    - Ignores all slots before the current hour (now.hour * 2), any elapsed
+      half-hour slots, and any leading cells stripped by the site.
     """
     if old.date_str != new.date_str:
         return True
@@ -506,11 +506,12 @@ def schedule_changed(old: ScrapedSchedule, new: ScrapedSchedule) -> bool:
 
     if old.active_slot >= 0 or new.active_slot >= 0:
         now = datetime.now(TZ)
+        current_hour_start = now.hour * 2
         now_buf = now + timedelta(seconds=60)
         buf_slot = 48 if now_buf.date() != now.date() else (
             now_buf.hour * 2 + (1 if now_buf.minute >= 30 else 0)
         )
-        start = max(start, old.active_slot, new.active_slot, buf_slot)
+        start = max(start, current_hour_start, old.active_slot, new.active_slot, buf_slot)
 
     if start >= 48:
         return False
@@ -534,6 +535,7 @@ class OblenergoScraper:
         self.last_schedule: Optional[ScrapedSchedule] = None
         self.tomorrow_schedule: Optional[ScrapedSchedule] = None
         self.tomorrow_initialized = False
+        self.last_past_date: Optional[str] = None
         self.last_fetch_error: Optional[str] = None
         self.last_fetch_at: Optional[datetime] = None
         self.last_update_at: Optional[datetime] = None
@@ -636,6 +638,7 @@ class OblenergoScraper:
         # If the main URL already shows tomorrow's date (e.g. late evening / no outages today),
         # never mislabel it as "today's schedule" — route it to `tomorrow` instead.
         if main_date is not None and main_date > kyiv_today:
+            self.last_past_date = None
             main_sched.active_slot = -1
             today_sched: Optional[ScrapedSchedule] = None
             link = self.find_tomorrow_link(html_text)
@@ -651,9 +654,15 @@ class OblenergoScraper:
             self.fetch_ok_count += 1
             return FetchResult(today_sched, main_sched, True)
 
-        today_sched = main_sched
+        # If the main page still shows a past date (e.g. 30.12.2026 on 01.01.2027
+        # when no new outages were scheduled), do NOT treat it as today's schedule.
         if main_date is not None and main_date < kyiv_today:
+            self.last_past_date = main_sched.date_str
             log.info("Main page still shows past date %s (today is %s)", main_sched.date_str, kyiv_today)
+            today_sched = None
+        else:
+            self.last_past_date = None
+            today_sched = main_sched
 
         link = self.find_tomorrow_link(html_text)
         if link is None:
@@ -673,7 +682,7 @@ class OblenergoScraper:
         if (
             tomorrow is None
             or tomorrow.date_str != date_txt
-            or tomorrow.date_str == today_sched.date_str
+            or (today_sched is not None and tomorrow.date_str == today_sched.date_str)
             or (tomorrow_date is not None and tomorrow_date <= kyiv_today)
         ):
             log.info("Tomorrow link present (%s) but no valid future table behind it", date_txt)
@@ -1282,6 +1291,11 @@ async def post_init(app: Application) -> None:
                     restored.active_slot = -1
                     scraper.tomorrow_schedule = restored
                     scraper.tomorrow_initialized = True
+            elif restored_date is not None and restored_date < kyiv_today:
+                log.info(
+                    "Ignoring stale schedule %s from Redis (today=%s).",
+                    restored.date_str, kyiv_today,
+                )
             else:
                 scraper.last_schedule = restored
                 log.info(
@@ -1354,7 +1368,7 @@ async def send_schedule_replica(
     if sched is None or (sched_date is not None and sched_date != kyiv_today):
         sched = await refresh_and_notify(ctx.bot)
         sched_date = parse_schedule_date(sched.date_str) if sched else None
-        if sched is not None and sched_date is not None and sched_date > kyiv_today:
+        if sched is not None and sched_date is not None and sched_date != kyiv_today:
             sched = None
 
     if not sched:
@@ -1369,6 +1383,15 @@ async def send_schedule_replica(
             await ctx.bot.send_message(
                 chat_id,
                 "На сайті вже відображається графік на завтра — натисніть «Графік на завтра».",
+            )
+        elif scraper.last_past_date:
+            today_uk = html.escape(format_uk_date(kyiv_today.strftime("%d.%m.%Y")))
+            past_str = html.escape(scraper.last_past_date)
+            await ctx.bot.send_message(
+                chat_id,
+                f"ℹ️ На сьогодні (<b>{today_uk}</b>) графік відключень ще не опубліковано "
+                f"(на сайті зараз відображається останній графік за <code>{past_str}</code>).",
+                parse_mode=ParseMode.HTML,
             )
         else:
             await ctx.bot.send_message(chat_id, "Графік на сьогодні не знайдено.")
@@ -1453,6 +1476,11 @@ async def on_debug_website_status(update: Update, ctx: ContextTypes.DEFAULT_TYPE
             f"• Груп зчитано: <b>{len(sched.slots)}</b>\n"
             f"• active_slot: <code>{sched.active_slot}</code> | start_slot: <code>{sched.start_slot}</code>\n"
             f"• hash: <code>{html.escape(sched.html_hash[:12])}</code>"
+        )
+    elif scraper.last_past_date:
+        today_block = (
+            f"📅 <b>Сьогодні:</b> <b>не опубліковано</b> "
+            f"(на сайті стара дата: <code>{html.escape(scraper.last_past_date)}</code>)"
         )
     else:
         today_block = "📅 <b>Сьогодні:</b> <b>немає даних / не опубліковано</b>"
@@ -1617,7 +1645,6 @@ async def on_my_chat_member(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> N
         if getattr(cm.new_chat_member, "can_post_messages", True) is False and cm.chat.type == "channel":
             log.warning("Bot is admin in %s but cannot post messages", chat_id)
 
-        # Only greet when the bot was just promoted, not when its admin rights are edited later
         was_admin = cm.old_chat_member.status == "administrator"
 
         await allowed_channels.register_id_async(chat_id)
